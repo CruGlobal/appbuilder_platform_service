@@ -2505,6 +2505,17 @@ export default class ABModel extends ABModelCore {
    }
 
    /**
+    * sqlTextLiteral()
+    * write a text value as a SQL literal. A model that talks to another data
+    * source can override this when it needs a different format.
+    * @param {string} text
+    * @return {string}
+    */
+   sqlTextLiteral(text) {
+      return hexLiteral(text);
+   }
+
+   /**
     * convertConnectFieldCondition()
     * A helper function to decode a condition that attempts to see if a
     * connected field either contains/not contains/equals/not equals a given
@@ -2586,9 +2597,9 @@ export default class ABModel extends ABModelCore {
          var rawSelect =
             "(SELECT `{sourceFkName}` FROM `{joinTable}` WHERE `{targetFkName}` {ops} {value})";
 
-         const literal = (v) => hexLiteral(v);
+         const literal = (v) => this.sqlTextLiteral(v);
          // {fn} literal
-         // write a value as a hex text literal (no quotes to break out of).
+         // write a value as a text literal for this model's data source.
 
          var sqlValue;
          // if this is an IN statement, repackage our [values] to proper SQL form:
