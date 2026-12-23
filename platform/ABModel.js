@@ -39,6 +39,19 @@ const SQL_OPERATOR_RULES = {
 // plain SQL comparison signs that some callers send as the rule. They are
 // handled like the named rules: the value is bound.
 
+/**
+ * withoutOwnQuotes()
+ * Some callers that send a comparison sign as the rule also put their own
+ * quotes around the text: { rule: "=", value: "'abc'" }. Take that outer pair
+ * off, so the text inside is what gets compared.
+ * @param {any} value
+ * @return {any}
+ */
+function withoutOwnQuotes(value) {
+   if (typeof value != "string" || !/^'.*'$/s.test(value)) return value;
+   return value.slice(1, -1).replace(/''/g, "'");
+}
+
 // var __ModelPool = {};
 // reuse any previously created Model connections
 // to minimize .knex bindings (and connection pools!)
@@ -1413,6 +1426,7 @@ module.exports = class ABModel extends ABModelCore {
          )
       ) {
          operator = SQL_OPERATOR_RULES[condition.rule];
+         condition.value = withoutOwnQuotes(condition.value);
       }
       var value = condition.value;
 
