@@ -2,6 +2,40 @@ import ABModelCore from "../core/ABModelCore.js";
 import ABFieldDateTime from "../core/dataFields/ABFieldDateTimeCore.js";
 import { Model, raw, AjvValidator } from "objection";
 
+/**
+ * hexLiteral()
+ * write a text value as a SQL hex text literal.
+ * @param {string} text
+ * @return {string}
+ */
+function hexLiteral(text) {
+   const hex = Buffer.from("" + text, "utf8").toString("hex");
+   return hex.length ? `_utf8mb4 0x${hex}` : "''";
+}
+
+const SERVER_SQL = Symbol("ABModel.serverBuiltSQL");
+// {Symbol} SERVER_SQL
+// marks a condition whose .value is SQL text this file built itself.
+// A condition that comes in as JSON can never carry a Symbol, so a caller
+// can not set this mark.
+
+const KEY_SHAPE = /^`[^`]+`(\.`[^`]+`)*$/;
+// {RegExp} KEY_SHAPE
+// a key that was sent with backticks may only be `name` or `a`.`b`.`c`.
+
+const SQL_OPERATOR_RULES = {
+   "=": "=",
+   "<>": "<>",
+   "!=": "<>",
+   ">": ">",
+   ">=": ">=",
+   "<": "<",
+   "<=": "<=",
+};
+// {hash} SQL_OPERATOR_RULES
+// plain SQL comparison signs that some callers send as the rule. They are
+// handled like the named rules: the value is bound.
+
 // // var __ModelPool = {};
 // reuse any previously created Model connections
 // to minimize .knex bindings (and connection pools!)
@@ -1154,13 +1188,29 @@ export default class ABModel extends ABModelCore {
     * @param {ABUtil.reqService} req
     *        The request object associated with the current tenant/request
     */
-   parseCondition(condition, userData, req) {
+   parseCondition(condition, userData, req, bindings) {
+      // {obj} bindings  [optional]
+      // a hash of { name: value } that is handed to knex with the finished
+      // where text. When given, every value is put in the SQL as a :name
+      // placeholder and never as text.
+
       // 'have_no_relation' condition will be applied later
       if (condition == null || condition.rule == "have_no_relation")
          return condition;
 
+      // work on a copy. The caller may keep this condition (a formula field
+      // keeps its filter) and hand it in again.
+      condition = { ...condition };
+
       let skipQuotes = false;
       // @const {boolean} skip adding `` around the key
+
+      let valueIsServerBuilt = false;
+      // @const {boolean} the value was built by this method (not sent in),
+      // and its own parts are already bound.
+
+      let keyIsServerBuilt = false;
+      // @const {boolean} the key was looked up from a field id by this method.
 
       // Convert field id to column name
       if (this.AB.rules.isUUID(condition.key)) {
@@ -1173,6 +1223,7 @@ export default class ABModel extends ABModelCore {
          if (field) {
             // convert field's id to column name
             condition.key = field.conditionKey(userData, req);
+            keyIsServerBuilt = true;
 
             // if we are searching a multilingual field it is stored in translations so we need to search JSON
             if (field.isMultilingual) {
@@ -1284,7 +1335,8 @@ export default class ABModel extends ABModelCore {
                condition.rule != "is_not_empty"
             ) {
                condition.key = `DATE("${condition.key}")`;
-               condition.value = `DATE("${condition.value}")`;
+               condition.value = `DATE(${quoteMe(condition.value)})`;
+               valueIsServerBuilt = true;
                skipQuotes = true;
             }
 
@@ -1312,13 +1364,13 @@ export default class ABModel extends ABModelCore {
       // our basic where statement will be:
       var whereRaw = "{fieldName} {operator} {input}";
 
-      // make sure a value is properly Quoted:
+      // make sure a value can never be read as SQL:
       function quoteMe(value) {
-         if (value && value.replace) {
-            // FIX: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '
-            value = value.replace(/'/g, "''");
-         }
-         return "'" + value + "'";
+         // write the value as a hex text literal. It has no quote and no
+         // backslash in it, so it can not end the literal in any sql_mode
+         // (the driver's own escaping of bound values relies on backslash
+         // escapes, which NO_BACKSLASH_ESCAPES turns off).
+         return hexLiteral("" + value);
       }
 
       // remove fields from rules
@@ -1357,6 +1409,16 @@ export default class ABModel extends ABModelCore {
 
       // normal field name: ... or DATE(...)
       var columnName = condition.key;
+      if (
+         !keyIsServerBuilt &&
+         typeof columnName == "string" &&
+         columnName.indexOf("`") != -1 &&
+         !KEY_SHAPE.test(columnName)
+      ) {
+         // a key that was sent in (not looked up from a field id) and holds
+         // a backtick must be a plain quoted name. Anything else is refused.
+         throw new Error("ABModel.parseCondition(): invalid condition key");
+      }
       if (typeof columnName == "string" && !skipQuotes) {
          // make sure to ` ` columnName (if it isn't our special '1' condition )
          // see Policy:ABModelConvertSameAsUserConditions  for when that is applied
@@ -1388,10 +1450,21 @@ export default class ABModel extends ABModelCore {
       condition.rule = rule;
       // basic case:  simple conversion
       var operator = conversionHash[condition.rule];
+      if (
+         operator == undefined &&
+         Object.prototype.hasOwnProperty.call(
+            SQL_OPERATOR_RULES,
+            condition.rule,
+         )
+      ) {
+         operator = SQL_OPERATOR_RULES[condition.rule];
+      }
       var value = condition.value;
 
-      // If a function, then ignore quote. e.g. DATE('05-05-2020') or DATE(829c8d74.Ended)
-      if (!/^[A-Z][A-Z0-9]*\([^)]*\)$/.test(value)) {
+      // A value that only LOOKS like a function ( NAME(...) ) is still a
+      // value: it is bound like any other. Only a value this method built
+      // itself (the DATE(...) of a date field, above) is left as it is.
+      if (!valueIsServerBuilt) {
          value = quoteMe(value);
       }
 
@@ -1555,10 +1628,12 @@ export default class ABModel extends ABModelCore {
          case "in":
             operator = "IN";
 
-            // If condition.value is MySQL query command - (SELECT .. FROM ?)
+            // If condition.value is a sub query this file built itself
+            // - (SELECT .. FROM ?) - it is used as it is. Text that was sent
+            // in is never used as SQL.
             if (
-               typeof condition.value == "string" &&
-               RegExp("^[(].*[)]$").test(condition.value)
+               condition[SERVER_SQL] === true &&
+               typeof condition.value == "string"
             ) {
                value = condition.value;
             }
@@ -1586,10 +1661,12 @@ export default class ABModel extends ABModelCore {
          case "not_in":
             operator = "NOT IN";
 
-            // If condition.value is MySQL query command - (SELECT .. FROM ?)
+            // If condition.value is a sub query this file built itself
+            // - (SELECT .. FROM ?) - it is used as it is. Text that was sent
+            // in is never used as SQL.
             if (
-               typeof condition.value == "string" &&
-               RegExp("^[(].*[)]$").test(condition.value)
+               condition[SERVER_SQL] === true &&
+               typeof condition.value == "string"
             ) {
                value = condition.value;
             }
@@ -1619,11 +1696,19 @@ export default class ABModel extends ABModelCore {
             value = "NOW()";
             break;
          case "last_days":
-            value = `DATE_SUB(NOW(), INTERVAL ${condition.value} DAY) AND NOW()`;
+         case "next_days": {
+            // the number of days must be a whole number
+            const days = Number(condition.value);
+            if (!Number.isInteger(days)) {
+               whereRaw = " 1=0 ";
+               break;
+            }
+            value =
+               condition.rule == "last_days"
+                  ? `DATE_SUB(NOW(), INTERVAL ${days} DAY) AND NOW()`
+                  : `NOW() AND DATE_ADD(NOW(), INTERVAL ${days} DAY)`;
             break;
-         case "next_days":
-            value = `NOW() AND DATE_ADD(NOW(), INTERVAL ${condition.value} DAY)`;
-            break;
+         }
          case "is_current_date":
             operator = "BETWEEN";
             var datetimerange = this.AB.rules.getUTCDayTimeRange().split("|");
@@ -1693,9 +1778,12 @@ export default class ABModel extends ABModelCore {
          return `( ${cond} )`;
       }
 
-      // maybe it is an unprocessed cond obj:
+      // an unprocessed cond obj ( a rule .parseCondition() does not know )
+      // is refused. Its text is never put into the SQL.
       if (cond.key && cond.rule && cond.value) {
-         return `( ${cond.key} ${cond.rule} ${cond.value} )`;
+         throw new Error(
+            "ABModel.queryConditionsJoinConditions(): unsupported rule",
+         );
       }
 
       // maybe it is an empty condition {}
@@ -1726,7 +1814,7 @@ export default class ABModel extends ABModelCore {
     * @return {obj} newCond
     *        A copy of the given cond object
     */
-   queryConditionsParseConditions(cond, userData, req) {
+   queryConditionsParseConditions(cond, userData, req, bindings) {
       // if this is a top level "glue" constructor,
       // build a new one
       if (cond?.glue) {
@@ -1735,7 +1823,12 @@ export default class ABModel extends ABModelCore {
             rules: [],
          };
          (cond.rules || []).forEach((r) => {
-            var newR = this.queryConditionsParseConditions(r, userData, req);
+            var newR = this.queryConditionsParseConditions(
+               r,
+               userData,
+               req,
+               bindings,
+            );
             if (newR) {
                newCond.rules.push(newR);
             } else {
@@ -1745,7 +1838,7 @@ export default class ABModel extends ABModelCore {
          });
          return newCond;
       } else {
-         return this.parseCondition(cond, userData, req);
+         return this.parseCondition(cond, userData, req, bindings);
       }
    }
 
@@ -1840,16 +1933,21 @@ export default class ABModel extends ABModelCore {
 
          // Now walk through each of our conditions and turn them into their
          // sql WHERE statements
+         var bindings = {};
+         // {obj} bindings
+         // { name: value } of every value in the where. The SQL text only
+         // holds :name placeholders.
          var whereParsed = this.queryConditionsParseConditions(
             where,
             userData,
             req,
+            bindings,
          );
 
          // now join our where statements according to the .glue values
          var sqlWhere = this.queryConditionsJoinConditions(whereParsed, req);
          if (sqlWhere && sqlWhere.length > 0) {
-            query.whereRaw(sqlWhere);
+            query.whereRaw(sqlWhere, bindings);
          }
 
          // Special Case:  'have_no_relation' or 'have_relation'
@@ -1897,7 +1995,9 @@ export default class ABModel extends ABModelCore {
                // M:1 - Get rows that have relation with
                fnJoinRelated = query.innerJoinRelated.bind(query);
 
-               whereRaw = `${relation_name}.${objectLink.PK()} = '${r.value}'`;
+               whereRaw = `${relation_name}.${objectLink.PK()} = ${hexLiteral(
+                  r.value
+               )}`;
             }
 
             fnJoinRelated(relation_name).whereRaw(whereRaw);
@@ -2143,10 +2243,14 @@ export default class ABModel extends ABModelCore {
             if (orderField.key == "list") {
                // https://dev.mysql.com/doc/refman/8.0/en/string-functions.html#function_find-in-set
                query.orderByRaw(
-                  `IFNULL(FIND_IN_SET(${sortClause}, "${o.dir}"), 999) ASC`,
+                  `IFNULL(FIND_IN_SET(${sortClause}, ${hexLiteral(
+                     o.dir
+                  )}), 999) ASC`,
                );
             } else {
-               query.orderByRaw(sortClause + " " + o.dir);
+               query.orderByRaw(
+                  `${sortClause} ${/^desc$/i.test(o.dir) ? "DESC" : "ASC"}`
+               );
             }
          });
       }
@@ -2480,38 +2584,40 @@ export default class ABModel extends ABModelCore {
          };
 
          var rawSelect =
-            "(SELECT `{sourceFkName}` FROM `{joinTable}` WHERE `{targetFkName}` {ops} {quote}{percent}{value}{percent}{quote})";
+            "(SELECT `{sourceFkName}` FROM `{joinTable}` WHERE `{targetFkName}` {ops} {value})";
 
+         const literal = (v) => hexLiteral(v);
+         // {fn} literal
+         // write a value as a hex text literal (no quotes to break out of).
+
+         var sqlValue;
          // if this is an IN statement, repackage our [values] to proper SQL form:
          if (condition.rule == "in" || condition.rule == "not_in") {
-            if (Array.isArray(condition.value)) {
-               var sqlVal = condition.value
-                  .map((v) => v.uuid || v.username || v)
-                  .map((v) => (isNaN(v) ? `'${v}'` : v))
-                  .join(", ");
-
-               condition.value = `( ${sqlVal} )`;
-            }
-
-            // we don't quote the IN series
-            rawSelect = rawSelect.replaceAll("{quote}", "");
+            const list = Array.isArray(condition.value)
+               ? condition.value
+               : [condition.value];
+            sqlValue = `( ${list
+               .map((v) => v?.uuid || v?.username || v)
+               .map((v) => literal(v))
+               .join(", ")} )`;
          } else {
-            // all others get quoted
-            rawSelect = rawSelect.replaceAll("{quote}", "'");
+            const percent =
+               condition.rule == "contains" || condition.rule == "not_contains"
+                  ? "%"
+                  : "";
+            sqlValue = literal(`${percent}${condition.value}${percent}`);
          }
 
          // create sub-query to get values from MN table
+         // NOTE: a function is used for the last replace so "$" in the
+         // value is not read as a replace pattern.
          condition.value = rawSelect
             .replace("{sourceFkName}", sourceFkName)
             .replace("{joinTable}", joinTable)
             .replace("{targetFkName}", targetFkName)
             .replace("{ops}", mnOperators[condition.rule])
-            .replace("{value}", condition.value);
-
-         condition.value =
-            condition.rule == "contains" || condition.rule == "not_contains"
-               ? condition.value.replace(/{percent}/g, "%")
-               : condition.value.replace(/{percent}/g, "");
+            .replace("{value}", () => sqlValue);
+         condition[SERVER_SQL] = true;
 
          condition.rule =
             ["contains", "equals", "in"].indexOf(condition.rule) > -1
