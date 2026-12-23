@@ -323,6 +323,17 @@ module.exports = function FNModelNetsuite({ ABModelPlugin }) {
       }
 
       /**
+       * sqlTextLiteral()
+       * NetSuite can not read the hex literals that ABModel uses, so write a
+       * quoted text value.
+       * @param {string} text
+       * @return {string}
+       */
+      sqlTextLiteral(text) {
+         return `'${String(text).replace(/'/g, "''")}'`;
+      }
+
+      /**
        * @method parseCondition
        * Return an SQL Where clause based upon the current condition object.
        * @param {obj} condition
